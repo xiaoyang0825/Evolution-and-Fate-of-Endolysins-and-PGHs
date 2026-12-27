@@ -2,15 +2,12 @@
 """Summarize endolysin retention and marker detection across prophage completeness."""
 
 from argparse import ArgumentParser
-from math import exp, floor, log, log1p, sqrt
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.integrate import quad
 from scipy.ndimage import gaussian_filter1d
-from scipy.special import betaln
-from scipy.stats import linregress, t
+from scipy.stats import false_discovery_control, linregress, pearsonr, t
 
 ROOT = Path(__file__).resolve().parents[2]
 MARKERS = [
@@ -52,56 +49,39 @@ def summarize(df):
     return pd.DataFrame(rows), pd.concat(profiles, ignore_index=True)
 
 
-def log_p_two_sided(r, n):
-    """Log of the two-sided slope-test P value for simple linear regression.
-
-    The t test gives I_z(a, 1/2) with z = 1 - r^2 and a = (n - 2)/2.
-    Substitute u = z exp(-s/a) in the incomplete beta integral. Factoring
-    out z^a before integration keeps very small probabilities representable.
-    """
-    a = (n - 2) / 2
-    z = 1 - r*r
-
-    def integrand(s):
-        return exp(-s) / sqrt(1 - z*exp(-s/a))
-
-    integral, _ = quad(integrand, 0, np.inf, epsabs=1e-12, epsrel=1e-12)
-    return a*log1p(-r*r) - log(a) - betaln(a, 0.5) + log(integral)
-
-
-def adjust_bh(log_p):
-    """Apply the Benjamini–Hochberg correction in log space."""
-    order = np.argsort(log_p)
-    ranked = log_p[order] + np.log(len(order) / np.arange(1, len(order) + 1))
-    adjusted = np.empty_like(ranked)
-    adjusted[order] = np.minimum(0, np.minimum.accumulate(ranked[::-1])[::-1])
-    return adjusted
-
-
-def scientific(log_p):
-    """Format small probabilities directly from their logarithms."""
-    power = floor(log_p / log(10))
-    mantissa = round(exp(log_p - power*log(10)), 7)
-    if mantissa >= 10:
-        mantissa, power = 1, power + 1
-    return f"{mantissa:.7f}e{power:+d}"
-
-
 def marker_retention(df):
+    """Fit detection rates across equally weighted 1-percentage-point bins (Fig. 4e)."""
     eligible = df.loc[df.length_kb.le(100)]
-    x = eligible.checkv_completeness_pct.to_numpy(dtype=float)
-    n = len(x)
-    bins = np.minimum(99, np.floor(x).astype(int))
-    grid = np.linspace(0, 100, 401)
+    completeness = eligible.checkv_completeness_pct
+    # Half-open bins [k, k+1), with 100% included in the final bin.
+    starts = np.minimum(99, np.floor(completeness).astype(int)).rename("bin_start")
+    grouped = eligible.groupby(starts, sort=True)
+    bins = grouped.size().to_frame("n")
+    bins["mean_completeness_pct"] = grouped.checkv_completeness_pct.mean()
+    bins = bins.join(grouped[MARKERS].sum().mul(100).div(bins.n, axis=0))
+    bins = bins.loc[bins.n >= 30].reset_index()
+    n = len(bins)
+    if n < 3:
+        raise ValueError("At least three bins with 30 or more prophages each are required.")
+
+    # Each retained bin contributes one point irrespective of the bin count.
+    x = bins.mean_completeness_pct.to_numpy()
+    grid = np.linspace(100, 0, 401)
     leverage = 1/n + (grid - x.mean())**2 / np.sum((x - x.mean())**2)
     critical = t.ppf(0.975, n - 2)
-    models, points, curves, log_p = [], [], [], []
+    models, points, curves = [], [], []
     for marker in MARKERS:
-        y = 100 * eligible[marker].to_numpy(dtype=float)
+        y = bins[marker].to_numpy()
+        if np.ptp(y) == 0:
+            raise ValueError(f"Cannot compute a Pearson correlation for constant rates: {marker}")
         fit = linregress(x, y)
-        models.append(dict(marker=marker, n=n, beta=fit.slope,
-                           intercept=fit.intercept, r=fit.rvalue))
-        log_p.append(log_p_two_sided(fit.rvalue, n))
+        r, p = pearsonr(x, y, alternative="two-sided")
+        models.append(dict(marker=marker, n_bins=n, n_prophages=bins.n.sum(), df=n-2,
+                           beta=fit.slope, intercept=fit.intercept, r=r, p=p))
+        local = bins[["bin_start", "n", "mean_completeness_pct"]].copy()
+        local.insert(1, "marker", marker)
+        local["retention_pct"] = y
+        points.append(local)
 
         fitted = fit.intercept + fit.slope * grid
         resid = y - (fit.intercept + fit.slope * x)
@@ -110,16 +90,8 @@ def marker_retention(df):
                                         fitted_pct=fitted, ci95_low=fitted-half_width,
                                         ci95_high=fitted+half_width)))
 
-        # One-percentage-point bins summarize the observations for display.
-        local = pd.DataFrame(dict(bin_start=bins, x=x, y=y)).groupby("bin_start").agg(
-            n=("y", "size"), mean_completeness_pct=("x", "mean"), retention_pct=("y", "mean"))
-        local.insert(0, "marker", marker)
-        points.append(local.loc[local.n >= 30].reset_index())
-
     stats = pd.DataFrame(models)
-    for key, values in [("p", np.asarray(log_p)), ("p_adj_bh", adjust_bh(np.asarray(log_p)))]:
-        stats[key] = [scientific(value) for value in values]
-        stats["log10_" + key] = values / log(10)
+    stats["p_adj_bh"] = false_discovery_control(stats.p.to_numpy(), method="bh")
     return stats.sort_values("beta", ascending=False), pd.concat(points), pd.concat(curves)
 
 
@@ -137,7 +109,7 @@ def main():
                         ("marker_fits", curves)]:
         table.to_csv(args.out / f"{name}.tsv", sep="\t", index=False, float_format="%.15g")
     print(summary.to_string(index=False))
-    print(stats[["marker", "n", "beta", "r", "p_adj_bh"]].to_string(index=False))
+    print(stats[["marker", "n_bins", "n_prophages", "beta", "r", "p_adj_bh"]].to_string(index=False))
     print(f"Results written to {args.out}")
 
 
